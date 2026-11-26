@@ -31,6 +31,24 @@
   const put = (store, value, key) => run(store, 'readwrite', (s) => s.put(value, key));
   const del = (store, key) => run(store, 'readwrite', (s) => s.delete(key));
   const clear = (store) => run(store, 'readwrite', (s) => s.clear());
+  // read-modify-write of one outbox item in a single transaction, so an edit the scout saves while an upload is
+  // running is never overwritten by the upload's older copy. fn(stored) returns the new value, null to delete it, or
+  // undefined to leave it alone; resolves to what fn returned.
+  const swap = async (key, fn) => {
+    const db = await open();
+    return new Promise((ok, no) => {
+      const t = db.transaction('outbox', 'readwrite'), s = t.objectStore('outbox'), r = s.get(key); let out;
+      r.onsuccess = () => { out = fn(r.result); if (out === null) s.delete(key); else if (out !== undefined) s.put(out); };
+      t.oncomplete = () => ok(out);
+      t.onerror = t.onabort = () => no(t.error || new Error('This device could not save the entry. Its storage is full or blocked.'));
+    });
+  };
+  // only if it is still the version this upload sent (undefined: it was edited or discarded meanwhile)
+  const ifCurrent = (item, next) => swap(item.key, (v) => (v && v.mid === item.mid ? next && { ...next, attempted: !!(next.attempted || v.attempted) } : undefined));
+  // the server was reached but could not answer (overloaded, restarting, pool exhausted, deadlock): nothing was
+  // refused, so the entry waits and is tried again later instead of being parked as an error for the scout
+  const busy = (e) => !!e && (!!e.busy || [408, 425, 429, 502, 503, 504].includes(e.status) || (e.status >= 520 && e.status <= 530)
+    || /^(PGRST00[0-3]|08\d{3}|40001|40P01|53\d{3}|55P03|57014|57P0[1-3])$/.test(e.code || ''));
 
   const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)));
@@ -94,46 +112,49 @@
   }
 
   // Upload one account's waiting items: events first (reports are filed to them), then oldest first.
-  // send(item) resolves to the server's reply, or throws with .offline / .auth set when nothing can be sent now.
+  // send(item) resolves to the server's reply, or throws with .offline / .auth set when nothing can be sent now
+  // (an error carrying a 5xx .status or a transient Postgres .code also stops the run: see busy()).
   // Items parked with an error are skipped unless retry is set; conflicts always wait for a person.
   async function push(send, { uid, team, retry = false } = {}) {
     const out = { sent: 0, stop: null, touched: new Set() };
     const items = (await all('outbox')).filter((x) => x.uid === uid).sort((a, b) => (b.kind === 'event') - (a.kind === 'event') || a.at - b.at);
     for (let item of items) {
       if (item.conflict || (item.error && !retry)) continue;
-      if (item.team !== team) { item.error = 'You are no longer on the team this was filed for.'; await put('outbox', item); continue; }
+      if (item.team !== team) { await ifCurrent(item, { ...item, error: 'You are no longer on the team this was filed for.' }); continue; }
       for (let attempt = 0; attempt < 3; attempt++) {
         let res;
+        // from here on this record may exist on the server (the app must send a delete for it, not just forget it)
+        if (!item.attempted) { item.attempted = true; await swap(item.key, (v) => (v && !v.attempted ? { ...v, attempted: true } : undefined)); }
         try { res = await send(item); } catch (e) {
           if (e.offline || e.auth) { out.stop = e.offline ? 'offline' : 'auth'; return out; }
-          item.error = e.message || 'The server refused this entry.'; item.tries = (item.tries || 0) + 1; await put('outbox', item);
+          if (busy(e)) { out.stop = 'busy'; return out; }
+          await ifCurrent(item, { ...item, error: e.message || 'The server refused this entry.', tries: (item.tries || 0) + 1 });
           break;
         }
-        const now = await get('outbox', item.key);
-        const current = !!now && now.mid === item.mid;       // false: edited or discarded while this was in flight
         if (res.status === 'ok') {
-          if (current) await del('outbox', item.key);
-          if (current || !now) for (const k of await applyRow(item, res.row)) out.touched.add(k);
+          const current = (await ifCurrent(item, null)) !== undefined;       // false: edited or discarded while in flight
+          if (current || !(await get('outbox', item.key))) for (const k of await applyRow(item, res.row)) out.touched.add(k);
           out.sent++;
           break;
         }
-        if (!current) break;
+        const now = await get('outbox', item.key);
+        if (!now || now.mid !== item.mid) break;
         const server = res.server;
         // the server copy is this phone's own earlier attempt (its reply was lost): carry on from it
-        const own = server && (item.revs || []).includes(server.client_rev);
+        const own = server && [...(item.revs || []), item.mid].includes(server.client_rev);
         const merged = !server || item.kind === 'del' || own ? null : merge(item.kind, item.row, item.snap, server);
         if (own || (merged && merged.row)) {
-          item = { ...item, row: merged ? merged.row : item.row, base: server.updated_at, snap: server, revs: [...(item.revs || []), item.mid], mid: uuid(), error: null };
-          await put('outbox', item);
+          const next = { ...item, row: merged ? merged.row : item.row, base: server.updated_at, snap: server, revs: [...(item.revs || []), item.mid], mid: uuid(), error: null };
+          if ((await ifCurrent(item, next)) === undefined) break;
+          item = next;
           continue;
         }
-        item.conflict = { server, fields: merged ? merged.fields : [] }; item.error = null;
-        await put('outbox', item);
+        await ifCurrent(item, { ...item, conflict: { server, fields: merged ? merged.fields : [] }, error: null });
         break;
       }
     }
     return out;
   }
 
-  self.OdOutbox = { get, all, keys, put, del, clear, uuid, rpcOf, merge, applyRow, push };
+  self.OdOutbox = { get, all, keys, put, del, clear, swap, busy, uuid, rpcOf, merge, applyRow, push };
 })();

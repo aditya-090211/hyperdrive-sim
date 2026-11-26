@@ -28,4 +28,7 @@ class NoCache(http.server.SimpleHTTPRequestHandler):
 
 if __name__ == '__main__':
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
-    http.server.ThreadingHTTPServer(('127.0.0.1', port), NoCache).serve_forever()
+    # Chrome opens many connections at once; the default backlog of 5 makes some of them refused under test load
+    class Server(http.server.ThreadingHTTPServer):
+        request_queue_size = 128
+    Server(('127.0.0.1', port), NoCache).serve_forever()

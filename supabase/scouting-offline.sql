@@ -76,6 +76,10 @@ begin
   return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
 end $$;
 
+-- Ten phones push at once at a competition, so every function below expects company: a parallel request may create,
+-- change or delete the same row between this function's read and its write. Inserts use ON CONFLICT DO NOTHING and
+-- writes are conditional on the updated_at the phone saw; when a write finds nothing, the row is read again and the
+-- reply says what actually happened (ok for this phone's own earlier attempt, otherwise a conflict), never an error.
 create or replace function public.scout_push_report(r jsonb, base timestamptz, rev uuid) returns jsonb
 language plpgsql set search_path = '' as $$
 declare cur public.scout_reports; rid uuid := (r ->> 'id')::uuid;
@@ -87,8 +91,12 @@ begin
     insert into public.scout_reports (id, team_id, event_id, match_type, match_number, robot_number, alliance, station, data, client_rev)
     values (rid, (r ->> 'team_id')::uuid, (r ->> 'event_id')::uuid, coalesce(r ->> 'match_type', 'qm'), (r ->> 'match_number')::smallint,
             r ->> 'robot_number', r ->> 'alliance', (r ->> 'station')::smallint, r -> 'data', rev)
+    on conflict (id) do nothing
     returning * into cur;
-    return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
+    if found then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
+    -- a parallel request filed it first (a retry that overtook the original, or the same report from a second phone)
+    select * into cur from public.scout_reports where id = rid;
+    if not found then raise exception 'That report id is already in use'; end if;     -- another team's row
   end if;
   if cur.client_rev = rev then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
   if base is null or cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
@@ -99,7 +107,9 @@ begin
   returning * into cur;
   if not found then
     select * into cur from public.scout_reports where id = rid;
-    if found and cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
+    if not found then return jsonb_build_object('status', 'conflict', 'server', null); end if;        -- deleted meanwhile
+    if cur.client_rev = rev then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
+    if cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
     raise exception 'Only the scout who filed this report, or a team lead, can change it';
   end if;
   return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
@@ -108,7 +118,7 @@ end $$;
 -- one pit report per robot per event: a second scout's report for the same robot comes back as a conflict to merge
 create or replace function public.scout_push_pit(p jsonb, base timestamptz, rev uuid) returns jsonb
 language plpgsql set search_path = '' as $$
-declare cur public.scout_pits;
+declare cur public.scout_pits; pid uuid;
 begin
   if auth.uid() is null then raise exception 'Not signed in'; end if;
   select * into cur from public.scout_pits x
@@ -118,13 +128,26 @@ begin
     if base is not null then return jsonb_build_object('status', 'conflict', 'server', null); end if;
     insert into public.scout_pits (id, team_id, event_id, robot_number, data, client_rev)
     values ((p ->> 'id')::uuid, (p ->> 'team_id')::uuid, (p ->> 'event_id')::uuid, p ->> 'robot_number', p -> 'data', rev)
+    on conflict do nothing
     returning * into cur;
-    return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
+    if found then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
+    -- another scout pit-scouted this robot at the same moment: theirs is the stored copy
+    select * into cur from public.scout_pits x
+     where x.event_id = (p ->> 'event_id')::uuid
+       and coalesce(nullif(ltrim(x.robot_number, '0'), ''), '0') = coalesce(nullif(ltrim(p ->> 'robot_number', '0'), ''), '0');
+    if not found then raise exception 'That pit report id is already in use'; end if;
   end if;
   if cur.client_rev = rev then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
   if base is null or cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
-  update public.scout_pits set data = p -> 'data', client_rev = rev where id = cur.id and updated_at = base returning * into cur;
-  if not found then raise exception 'Only the scout who filed this pit report, or a team lead, can change it'; end if;
+  pid := cur.id;
+  update public.scout_pits set data = p -> 'data', client_rev = rev where id = pid and updated_at = base returning * into cur;
+  if not found then
+    select * into cur from public.scout_pits where id = pid;
+    if not found then return jsonb_build_object('status', 'conflict', 'server', null); end if;
+    if cur.client_rev = rev then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
+    if cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
+    raise exception 'Only the scout who filed this pit report, or a team lead, can change it';
+  end if;
   return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
 end $$;
 
@@ -135,17 +158,29 @@ begin
   if auth.uid() is null then raise exception 'Not signed in'; end if;
   select * into cur from public.scout_picklists where event_id = ev;
   if not found then
-    insert into public.scout_picklists (event_id, team_id, data, client_rev) values (ev, (p ->> 'team_id')::uuid, p -> 'data', rev) returning * into cur;
-    return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
+    insert into public.scout_picklists (event_id, team_id, data, client_rev) values (ev, (p ->> 'team_id')::uuid, p -> 'data', rev)
+    on conflict (event_id) do nothing
+    returning * into cur;
+    if found then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
+    -- a teammate saved the first pick list for this event at the same moment
+    select * into cur from public.scout_picklists where event_id = ev;
+    if not found then raise exception 'You do not have access to this pick list'; end if;
   end if;
   if cur.client_rev = rev then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
   if base is null or cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
   update public.scout_picklists set data = p -> 'data', client_rev = rev where event_id = ev and updated_at = base returning * into cur;
-  if not found then raise exception 'You do not have access to this pick list'; end if;
+  if not found then
+    select * into cur from public.scout_picklists where event_id = ev;
+    if not found then return jsonb_build_object('status', 'conflict', 'server', null); end if;
+    if cur.client_rev = rev then return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur)); end if;
+    if cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
+    raise exception 'You do not have access to this pick list';
+  end if;
   return jsonb_build_object('status', 'ok', 'row', to_jsonb(cur));
 end $$;
 
--- deleting a report that someone changed after this phone last saw it is a conflict, not a delete
+-- deleting a report that someone changed after this phone last saw it is a conflict, not a delete. The delete itself
+-- is conditional on that copy, so an edit committed in between is never deleted along with it.
 create or replace function public.scout_push_delete(rid uuid, base timestamptz) returns jsonb
 language plpgsql set search_path = '' as $$
 declare cur public.scout_reports;
@@ -154,8 +189,13 @@ begin
   select * into cur from public.scout_reports where id = rid;
   if not found then return jsonb_build_object('status', 'ok', 'row', null); end if;
   if base is not null and cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
-  delete from public.scout_reports where id = rid;
-  if not found then raise exception 'Only the scout who filed this report, or a team lead, can delete it'; end if;
+  delete from public.scout_reports where id = rid and (base is null or updated_at = base);
+  if not found then
+    select * into cur from public.scout_reports where id = rid;
+    if not found then return jsonb_build_object('status', 'ok', 'row', null); end if;                -- deleted meanwhile
+    if base is not null and cur.updated_at <> base then return jsonb_build_object('status', 'conflict', 'server', to_jsonb(cur)); end if;
+    raise exception 'Only the scout who filed this report, or a team lead, can delete it';
+  end if;
   return jsonb_build_object('status', 'ok', 'row', null);
 end $$;
 

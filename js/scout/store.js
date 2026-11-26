@@ -34,6 +34,7 @@ export function friendly(err) {
   if (/duplicate key.*scout_pits/i.test(m)) return 'This robot already has a pit report for this event.';
   if (/wrong codes/i.test(m)) return 'Too many wrong codes. Wait 15 minutes and try again.';
   if (/rate limit|too many/i.test(m)) return 'Too many attempts. Wait a minute and try again.';
+  if (/^\s*</.test(m) || /schema cache/i.test(m)) return 'The server is busy. Try again in a minute.';   // a gateway's HTML error page
   return m.replace(/^error:\s*/i, '');
 }
 
@@ -68,8 +69,9 @@ class Remote {
     if (navigator.onLine === false) { this.onNet?.(false); throw new Error(friendly({ message: 'Failed to fetch' })); }
     let res;
     try { res = await timeout(p, 9000); } catch (e) { if (/fetch|network|timed out|load failed/i.test(e.message)) this.onNet?.(false); throw new Error(friendly(e)); }
-    const { data, error } = res;
-    if (error) { this.onNet?.(!/failed to fetch|network|load failed/i.test(error.message || '')); throw new Error(friendly(error)); }
+    const { data, error, status } = res;
+    // status and code travel with the message so the outbox can tell a busy server (wait, retry) from a refusal
+    if (error) { this.onNet?.(!/failed to fetch|network|load failed/i.test(error.message || '')); throw Object.assign(new Error(friendly(error)), { status, code: error.code }); }
     this.onNet?.(true);
     return data;
   }
@@ -327,11 +329,16 @@ export class Store {
   // still waiting for a connection); rejects if the phone could not store it or the server refused this entry.
   async enqueue(kind, row) {
     const key = `${this.uid}|${kind === 'del' ? 'report' : kind}|${row.id}`;
-    const old = this.queue.find((q) => q.key === key);
-    const snap = old ? old.snap : this.serverRow(kind, row);
-    const item = { key, kind, row, at: old?.at || Date.now(), team: row.team_id, uid: this.uid, mid: uuid(), revs: old ? [...old.revs, old.mid] : [],
-      base: old ? old.base : snap?.updated_at || null, snap, tries: 0, error: null, conflict: old?.conflict || null, attempted: !!old?.attempted };
-    await db.put('outbox', item);
+    const mem = this.queue.find((q) => q.key === key);
+    // built from the copy on the device, read and replaced in one step: an upload running right now may have moved it
+    // on (marked it sent, or merged it with the server's copy) since this.queue was last read
+    const item = await db.swap(key, (stored) => {
+      const old = stored || mem || null;
+      const snap = old ? old.snap : this.serverRow(kind, row);
+      const revs = [...new Set([...(mem ? [...(mem.revs || []), mem.mid] : []), ...(stored ? [...(stored.revs || []), stored.mid] : [])])];
+      return { key, kind, row, at: old?.at || Date.now(), team: row.team_id, uid: this.uid, mid: uuid(), revs,
+        base: old ? old.base : snap?.updated_at || null, snap, tries: 0, error: null, conflict: old?.conflict || null, attempted: !!(stored?.attempted || mem?.attempted) };
+    });
     this.queue = [...this.queue.filter((q) => q.key !== key), item];
     this.emit();
     this.askBackgroundSync();
@@ -349,10 +356,11 @@ export class Store {
     return { state, unsynced: mine.length, stuck, auth: this.authStale };
   }
 
+  // (db.push marks the item attempted before calling this)
   async send(item) {
-    if (!item.attempted) { item.attempted = true; await db.put('outbox', item); }
     try { return await this.api.push(item); } catch (e) {
-      if (/connection|offline|fetch|timed out/i.test(e.message)) e.offline = true;
+      if (db.busy(e)) e.busy = true;
+      else if (/connection|offline|fetch|timed out/i.test(e.message)) e.offline = true;
       else if (/session|jwt|token|signed in/i.test(e.message)) e.auth = true;
       throw e;
     }
@@ -389,7 +397,8 @@ export class Store {
   schedule() {
     clearTimeout(this.timer);
     if (!this.queue.some((q) => q.uid === this.uid && !q.error && !q.conflict)) { this.delay = 5000; return; }
-    this.timer = setTimeout(() => this.flush(), this.delay);
+    // +-20% so a room of phones that lost the same Wi-Fi (or met the same busy server) do not retry in lockstep
+    this.timer = setTimeout(() => this.flush(), Math.round(this.delay * (0.8 + Math.random() * 0.4)));
     this.delay = Math.min(this.delay * 2, 300000);
     this.askBackgroundSync();
   }

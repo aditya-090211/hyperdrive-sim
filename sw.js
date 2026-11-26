@@ -8,7 +8,7 @@
 //    outbox with js/scout/outbox.js, the same code the app runs, and tells any open Scout tab to re-read its data.
 importScripts('/js/scout/outbox.js');
 
-const CACHE = 'od-scout-v9';
+const CACHE = 'od-scout-v10';
 const SHELL = ['/scout', '/js/scout/app.js', '/js/scout/store.js', '/js/scout/game.js', '/js/scout/insights.js', '/js/scout/outbox.js',
   '/js/auth-client.js', '/js/handoff.js', '/js/supabase-config.js', '/css/od.css', '/css/scout.css', '/css/punk.css', '/lib/supabase.umd.js',
   '/manifest.webmanifest', '/assets/scout-icon.svg', '/assets/scout-192.png', '/assets/scout-512.png',
@@ -82,7 +82,7 @@ async function sendFromWorker(auth, item) {
   } catch { throw Object.assign(new Error('No connection'), { offline: true }); }
   const body = await res.json().catch(() => null);
   if (res.status === 401 || /jwt/i.test(body?.message || '')) throw Object.assign(new Error('Your session ended'), { auth: true });
-  if (!res.ok) throw new Error(body?.message || `The server refused this entry (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(body?.message || `The server refused this entry (${res.status})`), { status: res.status, code: body?.code });
   return body;
 }
 async function backgroundSync() {
@@ -91,6 +91,6 @@ async function backgroundSync() {
   const out = await self.OdOutbox.push((item) => sendFromWorker(auth, item), { uid: auth.uid, team: auth.team });
   const tabs = await self.clients.matchAll({ type: 'window' });
   for (const c of tabs) c.postMessage({ type: 'od-scout-synced', sent: out.sent });
-  if (out.stop === 'offline') throw new Error('still offline');       // the browser tries again later
+  if (out.stop === 'offline' || out.stop === 'busy') throw new Error('still waiting');   // the browser tries again later
 }
 self.addEventListener('sync', (e) => { if (e.tag === 'od-scout-sync') e.waitUntil(backgroundSync()); });
